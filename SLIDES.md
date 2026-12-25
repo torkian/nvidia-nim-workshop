@@ -57,7 +57,8 @@ Walk through Cell 1 (auth) and Cell 2 (the `ask` function).
 
 **Talk through it line by line:**
 - `base_url='https://integrate.api.nvidia.com/v1'` → "this is where NVIDIA hosts the model"
-- `model='meta/llama-3.1-8b-instruct'` → "any model on build.nvidia.com works here"
+- `model='nvidia/nemotron-3.5-super-vl-120b-a12b'` → "any model on build.nvidia.com works here"
+- `extra_body=NO_THINK` → "Nemotron thinks before it answers by default; we switch that off for fast, direct answers"
 - `messages=[system, user]` → "this is the entire API"
 
 Run it. Show the output.
@@ -124,6 +125,6 @@ Have one backup question ready in case the room is quiet:
 ## Things to remember while presenting
 
 - **Don't read the code aloud.** Point and explain.
-- **Don't apologize for skipping things.** "We're using llama-3.1-8b because it's fast. Try others on your own" — and move on.
+- **Don't apologize for skipping things.** "We're using Nemotron 3.5 Super with thinking off because it's fast and reliable. Try others on your own" — and move on.
 - **If a student's key doesn't work** — have a backup key ready (revoke after). Don't let one student stall the room.
 - **When something errors live** — say "good, this is real software" and move on. Don't debug live for more than 30 seconds.

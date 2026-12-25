@@ -6,11 +6,13 @@ agent loop that lets the NIM model decide which to call.
 """
 
 import os
+import re
+import zlib
 import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, APIError
 import numpy as np
 
 load_dotenv()
@@ -27,18 +29,24 @@ client = OpenAI(
     api_key=API_KEY,
 )
 
-MODEL = "nvidia/nemotron-3-super-120b-a12b"   # the series' single model —
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"   # the series' single model —
                                          # this NVIDIA-tuned model is far more reliable
                                          # at tool calling, which matters once an agent
                                          # has to choose between tools instead of just chatting.
-EMBED_MODEL = "nvidia/nemotron-3-embed-1b"
+EMBED_MODEL = "nvidia/nemotron-3.5-embed-1b"
+
+# Nemotron 3.5 reasons ("thinks") before it answers by default, and that thinking
+# shares the max_tokens budget with the answer. We switch it OFF on every call for
+# fast, direct answers and clean tool calls.
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def ask(system_prompt: str, user_message: str) -> str:
     response = client.chat.completions.create(
         model=MODEL,
+        extra_body=NO_THINK,
         messages=[
-            {"role": "system", "content": "/no_think\n\n" + system_prompt},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},
         ],
         temperature=0.3,
@@ -66,13 +74,62 @@ knowledge_base = [
 ]
 
 
+# Hosted embedding models get retired or go down (it has happened to this series).
+# If the NVIDIA embedding model fails at startup, retrieval falls back to local word
+# matching for the WHOLE session: passages and questions must be embedded the same
+# way, or their vectors can't be compared.
+EMBED_MODE = "nvidia"
+
+
+def local_word_vector(text, dim=512):
+    """Fallback 'embedding': count each word into one of `dim` buckets."""
+    vec = np.zeros(dim, dtype=np.float32)
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vec[zlib.crc32(word.encode()) % dim] += 1.0
+    return vec
+
+
 def embed_texts(texts, input_type="passage"):
-    response = client.embeddings.create(
+    if EMBED_MODE == "local":
+        return [local_word_vector(t) for t in texts]
+    # Short timeout + one retry: if the endpoint is down we want the fallback
+    # in well under a minute, not after the SDK's default retries.
+    response = client.with_options(timeout=20, max_retries=1).embeddings.create(
         model=EMBED_MODEL,
         input=texts,
         extra_body={"input_type": input_type},
     )
     return [np.array(item.embedding, dtype=np.float32) for item in response.data]
+
+
+def embedding_unavailable(exc) -> bool:
+    """True when the embedding SERVICE can't serve us: an outage, a retired model, no
+    access. False for our own mistakes, like a bad key or a malformed request: those
+    must surface, not hide behind the fallback."""
+    status = getattr(exc, "status_code", None)
+    if status is None or status in (403, 404, 410, 429) or status >= 500:
+        return True                # no response, no access, retired, busy, server error
+    body = getattr(exc, "body", None)
+    detail = body.get("detail", "") if isinstance(body, dict) else ""
+    return status == 400 and "DEGRADED" in str(detail)
+
+
+def embed_passages(texts):
+    """Embed the knowledge base once at startup, falling back to local word
+    matching if the NVIDIA embedding service is unavailable."""
+    global EMBED_MODE
+    try:
+        return embed_texts(texts, input_type="passage")
+    except APIError as exc:
+        if not embedding_unavailable(exc):
+            raise                  # a bad key or a bad request is a bug to fix, not an outage
+        EMBED_MODE = "local"
+        body = getattr(exc, "body", None)
+        detail = body.get("detail", exc) if isinstance(body, dict) else exc
+        print(f"  ! NVIDIA embedding model unavailable: {type(exc).__name__}: {str(detail)[:160]}")
+        print("  ! FALLBACK MODE: retrieval now matches words, not meaning, so a reworded")
+        print("  ! question can miss a fact the knowledge base has. Answers stay grounded.")
+        return embed_texts(texts, input_type="passage")
 
 
 def cosine_similarity(a, b):
@@ -90,9 +147,9 @@ def retrieve_context(question: str, k: int = 3) -> str:
 
 
 print("Embedding USC knowledge base...")
-for item, emb in zip(knowledge_base, embed_texts([i["text"] for i in knowledge_base], "passage")):
+for item, emb in zip(knowledge_base, embed_passages([i["text"] for i in knowledge_base])):
     item["embedding"] = emb
-print(f"Embedded {len(knowledge_base)} chunks.")
+print(f"Embedded {len(knowledge_base)} chunks ({EMBED_MODE} embeddings).")
 
 
 # ── Workshop 5 starts here ────────────────────────────────────────────────────
@@ -155,7 +212,7 @@ def ask_agent(question: str) -> str:
         {
             "role": "system",
             "content": (
-                "/no_think\n\nYou are a USC campus assistant with two tools: "
+                "You are a USC campus assistant with two tools: "
                 "get_current_time and search_campus_info. "
                 "When the user asks something a tool can answer, call the tool, "
                 "then write the final answer based on the tool's result. "
@@ -170,6 +227,7 @@ def ask_agent(question: str) -> str:
     for _ in range(3):  # hard cap on tool-call iterations
         response = client.chat.completions.create(
             model=MODEL,
+            extra_body=NO_THINK,
             messages=messages,
             tools=tools,
             tool_choice="auto",

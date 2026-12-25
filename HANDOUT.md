@@ -16,7 +16,8 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model='meta/llama-3.1-8b-instruct',
+    model='nvidia/nemotron-3.5-super-vl-120b-a12b',
+    extra_body={'chat_template_kwargs': {'enable_thinking': False}},  # fast, direct answers
     messages=[
         {'role': 'system', 'content': 'You are a helpful assistant.'},
         {'role': 'user',   'content': 'Hello!'},

@@ -36,12 +36,18 @@ client = OpenAI(
     api_key=API_KEY or "not-needed-for-local-dev",
 )
 
-MODEL = "nvidia/nemotron-3-super-120b-a12b"
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+# Nemotron 3.5 reasons ("thinks") before it answers by default, and that thinking
+# shares the max_tokens budget with the answer. We switch it OFF on every call for
+# fast, direct answers.
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def ask(system_prompt: str, user_message: str) -> str:
     response = client.chat.completions.create(
         model=MODEL,
+        extra_body=NO_THINK,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},

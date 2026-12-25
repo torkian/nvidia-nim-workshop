@@ -26,6 +26,8 @@ keys, headers, or the full messages array. Keep trace files out of git.
 """
 
 import os
+import re
+import zlib
 import json
 import time
 import uuid
@@ -33,7 +35,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, APIError
 import numpy as np
 
 load_dotenv()
@@ -50,8 +52,17 @@ client = OpenAI(
     api_key=API_KEY,
 )
 
-MODEL = "nvidia/nemotron-3-super-120b-a12b"
-EMBED_MODEL = "nvidia/nemotron-3-embed-1b"
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+EMBED_MODEL = "nvidia/nemotron-3.5-embed-1b"
+
+# Nemotron 3.5 can reason ("think") before it answers, and that thinking shares the
+# max_tokens budget with the answer. Workshops 1-5 switch it off for fast, direct
+# answers. From Workshop 6 on the agent chains tools, and with thinking OFF Nemotron
+# 3.5 tends to keep calling tools until it runs out of steps. A little thinking
+# (medium effort) lets it plan, then stop. Workshop 14 measures this trade-off.
+THINK = {"chat_template_kwargs": {"enable_thinking": True, "medium_effort": True}}
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}   # one-shot calls with no tools
+AGENT_MAX_TOKENS = 4096   # thinking + answer share this budget, so leave room
 
 LOCAL_TZ = "America/Los_Angeles"
 TRACE_PATH = Path(__file__).resolve().parent / "traces" / "campus_assistant.jsonl"
@@ -77,13 +88,62 @@ knowledge_base = [
 ]
 
 
+# Hosted embedding models get retired or go down (it has happened to this series).
+# If the NVIDIA embedding model fails at startup, retrieval falls back to local word
+# matching for the WHOLE session: passages and questions must be embedded the same
+# way, or their vectors can't be compared.
+EMBED_MODE = "nvidia"
+
+
+def local_word_vector(text, dim=512):
+    """Fallback 'embedding': count each word into one of `dim` buckets."""
+    vec = np.zeros(dim, dtype=np.float32)
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vec[zlib.crc32(word.encode()) % dim] += 1.0
+    return vec
+
+
 def embed_texts(texts, input_type="passage"):
-    response = client.embeddings.create(
+    if EMBED_MODE == "local":
+        return [local_word_vector(t) for t in texts]
+    # Short timeout + one retry: if the endpoint is down we want the fallback
+    # in well under a minute, not after the SDK's default retries.
+    response = client.with_options(timeout=20, max_retries=1).embeddings.create(
         model=EMBED_MODEL,
         input=texts,
         extra_body={"input_type": input_type},
     )
     return [np.array(item.embedding, dtype=np.float32) for item in response.data]
+
+
+def embedding_unavailable(exc) -> bool:
+    """True when the embedding SERVICE can't serve us: an outage, a retired model, no
+    access. False for our own mistakes, like a bad key or a malformed request: those
+    must surface, not hide behind the fallback."""
+    status = getattr(exc, "status_code", None)
+    if status is None or status in (403, 404, 410, 429) or status >= 500:
+        return True                # no response, no access, retired, busy, server error
+    body = getattr(exc, "body", None)
+    detail = body.get("detail", "") if isinstance(body, dict) else ""
+    return status == 400 and "DEGRADED" in str(detail)
+
+
+def embed_passages(texts):
+    """Embed the knowledge base once at startup, falling back to local word
+    matching if the NVIDIA embedding service is unavailable."""
+    global EMBED_MODE
+    try:
+        return embed_texts(texts, input_type="passage")
+    except APIError as exc:
+        if not embedding_unavailable(exc):
+            raise                  # a bad key or a bad request is a bug to fix, not an outage
+        EMBED_MODE = "local"
+        body = getattr(exc, "body", None)
+        detail = body.get("detail", exc) if isinstance(body, dict) else exc
+        print(f"  ! NVIDIA embedding model unavailable: {type(exc).__name__}: {str(detail)[:160]}")
+        print("  ! FALLBACK MODE: retrieval now matches words, not meaning, so a reworded")
+        print("  ! question can miss a fact the knowledge base has. Answers stay grounded.")
+        return embed_texts(texts, input_type="passage")
 
 
 def cosine_similarity(a, b):
@@ -101,9 +161,9 @@ def retrieve_context(question: str, k: int = 3) -> str:
 
 
 print("Embedding USC knowledge base...")
-for item, emb in zip(knowledge_base, embed_texts([i["text"] for i in knowledge_base], "passage")):
+for item, emb in zip(knowledge_base, embed_passages([i["text"] for i in knowledge_base])):
     item["embedding"] = emb
-print(f"Embedded {len(knowledge_base)} chunks. Model: {MODEL}")
+print(f"Embedded {len(knowledge_base)} chunks ({EMBED_MODE} embeddings). Model: {MODEL}")
 
 
 # ── The three tools from Workshop 6 (unchanged) ───────────────────────────────
@@ -217,7 +277,7 @@ CATEGORIES = {"campus_event", "campus_hours", "campus_resource", "comparison", "
 REQUIRED_KEYS = ("status", "answer", "category", "items", "missing", "sources")
 
 SYSTEM_PROMPT = (
-    "/no_think\n\nYou are a USC campus assistant having an ongoing conversation with a student. "
+    "You are a USC campus assistant having an ongoing conversation with a student. "
     "You remember everything said earlier in this conversation.\n\n"
     "When a question refers back to something already discussed — words like 'that', "
     "'those', 'then', 'it', or 'the second one' — resolve the reference from the "
@@ -260,9 +320,9 @@ def validate_answer(data) -> list:
     for key in REQUIRED_KEYS:
         if key not in data:
             errors.append(f"missing required key: {key}")
-    if data.get("status") not in STATUSES:
+    if not isinstance(data.get("status"), str) or data["status"] not in STATUSES:
         errors.append(f"status must be one of {sorted(STATUSES)}")
-    if data.get("category") not in CATEGORIES:
+    if not isinstance(data.get("category"), str) or data["category"] not in CATEGORIES:
         errors.append(f"category must be one of {sorted(CATEGORIES)}")
     if "answer" in data and not isinstance(data["answer"], str):
         errors.append("answer must be a string")
@@ -274,15 +334,17 @@ def validate_answer(data) -> list:
     return errors
 
 
-def repair_answer_json(raw_text: str, errors: list) -> dict | None:
+def repair_answer_json(raw_text: str, errors: list, llm=None) -> dict | None:
+    llm = llm or client             # the session passes its own client (see ChatSession)
     try:
-        fix = client.chat.completions.create(
+        fix = llm.chat.completions.create(
             model=MODEL,
+            extra_body=NO_THINK,
             temperature=0,
             max_tokens=800,
             messages=[
                 {"role": "system", "content": (
-                    "/no_think\n\nYou fix malformed JSON. Return ONLY a single valid JSON object — "
+                    "You fix malformed JSON. Return ONLY a single valid JSON object — "
                     "no prose, no code fences.")},
                 {"role": "user", "content": (
                     f"This response was supposed to match a schema but had these problems: "
@@ -293,7 +355,7 @@ def repair_answer_json(raw_text: str, errors: list) -> dict | None:
             ],
         )
         data = parse_json_object(fix.choices[0].message.content or "")
-    except Exception:
+    except (APIError, ValueError):  # API trouble or still-unparseable JSON: fall back
         return None
     return data if not validate_answer(data) else None
 
@@ -396,13 +458,25 @@ class JsonlTracer:
         self.end_turn(final=None)
 
 
+def history_message(msg) -> dict:
+    """The assistant message we keep in history. Our history policy: keep answers
+    and tool calls, drop reasoning_content (the model's thinking for that step).
+    It keeps the history small, and the streamed path never collects it anyway."""
+    turn = msg.model_dump(exclude_none=True)
+    turn.pop("reasoning_content", None)
+    return turn
+
+
 class ChatSession:
     """Workshop 9's session, now traced. The loop is unchanged — the tracer is
     bolted onto its five seams: turn start, each model call, each tool call,
     validation, and the final answer."""
 
     def __init__(self, max_turns: int = 8, verbose: bool = True,
-                 trace_path: Path = TRACE_PATH):
+                 trace_path: Path = TRACE_PATH, llm=None):
+        # The OpenAI client this session talks to. Passing one in (instead of always
+        # using the module-level client) is what lets Workshop 12 hand it a resilient one.
+        self.llm = llm or client
         self.system = {"role": "system", "content": SYSTEM_PROMPT}
         self.messages = [self.system]
         self.max_turns = max_turns
@@ -424,9 +498,10 @@ class ChatSession:
         (a dict with prompt/completion/total tokens, or None when the endpoint
         didn't report it — never fake zeros)."""
         if not stream:
-            resp = client.chat.completions.create(
+            resp = self.llm.chat.completions.create(
                 model=MODEL, messages=self.messages, tools=tools,
-                tool_choice="auto", temperature=0.2, max_tokens=800,
+                extra_body=THINK,
+                tool_choice="auto", temperature=0.2, max_tokens=AGENT_MAX_TOKENS,
             )
             msg = resp.choices[0].message
             tool_calls = [{"id": tc.id, "name": tc.function.name,
@@ -437,11 +512,12 @@ class ChatSession:
                 usage = {"prompt_tokens": resp.usage.prompt_tokens,
                          "completion_tokens": resp.usage.completion_tokens,
                          "total_tokens": resp.usage.total_tokens}
-            return (msg.content or ""), tool_calls, msg.model_dump(exclude_none=True), usage
+            return (msg.content or ""), tool_calls, history_message(msg), usage
 
-        stream_resp = client.chat.completions.create(
+        stream_resp = self.llm.chat.completions.create(
             model=MODEL, messages=self.messages, tools=tools,
-            tool_choice="auto", temperature=0.2, max_tokens=800, stream=True,
+            extra_body=THINK,
+            tool_choice="auto", temperature=0.2, max_tokens=AGENT_MAX_TOKENS, stream=True,
         )
         text_parts, fragments = [], {}
         for chunk in stream_resp:
@@ -480,7 +556,7 @@ class ChatSession:
         meta = {"parse_ok": True, "errors": [], "repair_attempted": False,
                 "repair_succeeded": False}
         if not raw_text.strip():
-            # An empty reply is a real llama failure mode. Don't send it to repair —
+            # An empty reply is a real failure mode (thinking can use up max_tokens). Don't send it to repair —
             # with nothing to preserve, the repair model would invent facts.
             meta["parse_ok"] = False
             meta["errors"] = ["empty model response"]
@@ -495,7 +571,7 @@ class ChatSession:
             if self.verbose:
                 print(f"  (final JSON invalid: {meta['errors']} — attempting one repair)")
             meta["repair_attempted"] = True
-            repaired = repair_answer_json(raw_text, meta["errors"])
+            repaired = repair_answer_json(raw_text, meta["errors"], llm=self.llm)
             meta["repair_succeeded"] = repaired is not None
             data = repaired if repaired is not None else format_error()
         return data, meta
