@@ -4,6 +4,8 @@ Self-contained — carries the multi-turn ChatSession from Workshop 7 and adds
 ONE capability: streaming. Instead of waiting for the whole answer and printing
 it at once, we print each token as the model generates it — the difference
 between a script that hangs for three seconds and a product that feels alive.
+(Since Workshop 6 the agent thinks before it answers, so each step shows a short
+"(thinking...)" line first; the visible answer then streams token by token.)
 
 The flag is trivial: stream=True on the create() call. The lesson is what the
 stream gives you back. A streamed response arrives as many small CHUNKS, not one
@@ -17,11 +19,13 @@ calls or a final answer, and either run the tools or stop. Same control flow.
 """
 
 import os
+import re
+import zlib
 import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, APIError
 import numpy as np
 
 load_dotenv()
@@ -38,8 +42,16 @@ client = OpenAI(
     api_key=API_KEY,
 )
 
-MODEL = "nvidia/nemotron-3-super-120b-a12b"
-EMBED_MODEL = "nvidia/nemotron-3-embed-1b"
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+EMBED_MODEL = "nvidia/nemotron-3.5-embed-1b"
+
+# Nemotron 3.5 can reason ("think") before it answers, and that thinking shares the
+# max_tokens budget with the answer. Workshops 1-5 switch it off for fast, direct
+# answers. From Workshop 6 on the agent chains tools, and with thinking OFF Nemotron
+# 3.5 tends to keep calling tools until it runs out of steps. A little thinking
+# (medium effort) lets it plan, then stop. Workshop 14 measures this trade-off.
+THINK = {"chat_template_kwargs": {"enable_thinking": True, "medium_effort": True}}
+AGENT_MAX_TOKENS = 4096   # thinking + answer share this budget, so leave room
 
 LOCAL_TZ = "America/Los_Angeles"
 
@@ -63,13 +75,62 @@ knowledge_base = [
 ]
 
 
+# Hosted embedding models get retired or go down (it has happened to this series).
+# If the NVIDIA embedding model fails at startup, retrieval falls back to local word
+# matching for the WHOLE session: passages and questions must be embedded the same
+# way, or their vectors can't be compared.
+EMBED_MODE = "nvidia"
+
+
+def local_word_vector(text, dim=512):
+    """Fallback 'embedding': count each word into one of `dim` buckets."""
+    vec = np.zeros(dim, dtype=np.float32)
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vec[zlib.crc32(word.encode()) % dim] += 1.0
+    return vec
+
+
 def embed_texts(texts, input_type="passage"):
-    response = client.embeddings.create(
+    if EMBED_MODE == "local":
+        return [local_word_vector(t) for t in texts]
+    # Short timeout + one retry: if the endpoint is down we want the fallback
+    # in well under a minute, not after the SDK's default retries.
+    response = client.with_options(timeout=20, max_retries=1).embeddings.create(
         model=EMBED_MODEL,
         input=texts,
         extra_body={"input_type": input_type},
     )
     return [np.array(item.embedding, dtype=np.float32) for item in response.data]
+
+
+def embedding_unavailable(exc) -> bool:
+    """True when the embedding SERVICE can't serve us: an outage, a retired model, no
+    access. False for our own mistakes, like a bad key or a malformed request: those
+    must surface, not hide behind the fallback."""
+    status = getattr(exc, "status_code", None)
+    if status is None or status in (403, 404, 410, 429) or status >= 500:
+        return True                # no response, no access, retired, busy, server error
+    body = getattr(exc, "body", None)
+    detail = body.get("detail", "") if isinstance(body, dict) else ""
+    return status == 400 and "DEGRADED" in str(detail)
+
+
+def embed_passages(texts):
+    """Embed the knowledge base once at startup, falling back to local word
+    matching if the NVIDIA embedding service is unavailable."""
+    global EMBED_MODE
+    try:
+        return embed_texts(texts, input_type="passage")
+    except APIError as exc:
+        if not embedding_unavailable(exc):
+            raise                  # a bad key or a bad request is a bug to fix, not an outage
+        EMBED_MODE = "local"
+        body = getattr(exc, "body", None)
+        detail = body.get("detail", exc) if isinstance(body, dict) else exc
+        print(f"  ! NVIDIA embedding model unavailable: {type(exc).__name__}: {str(detail)[:160]}")
+        print("  ! FALLBACK MODE: retrieval now matches words, not meaning, so a reworded")
+        print("  ! question can miss a fact the knowledge base has. Answers stay grounded.")
+        return embed_texts(texts, input_type="passage")
 
 
 def cosine_similarity(a, b):
@@ -87,9 +148,9 @@ def retrieve_context(question: str, k: int = 3) -> str:
 
 
 print("Embedding USC knowledge base...")
-for item, emb in zip(knowledge_base, embed_texts([i["text"] for i in knowledge_base], "passage")):
+for item, emb in zip(knowledge_base, embed_passages([i["text"] for i in knowledge_base])):
     item["embedding"] = emb
-print(f"Embedded {len(knowledge_base)} chunks. Model: {MODEL}")
+print(f"Embedded {len(knowledge_base)} chunks ({EMBED_MODE} embeddings). Model: {MODEL}")
 
 
 # ── The three tools from Workshop 6 (unchanged) ───────────────────────────────
@@ -194,7 +255,7 @@ available_tools = {
 }
 
 SYSTEM_PROMPT = (
-    "/no_think\n\nYou are a USC campus assistant having an ongoing conversation with a student. "
+    "You are a USC campus assistant having an ongoing conversation with a student. "
     "You remember everything said earlier in this conversation.\n\n"
     "When a question refers back to something already discussed — words like 'that', "
     "'those', 'then', 'it', or 'the second one' — resolve the reference from the "
@@ -212,6 +273,15 @@ SYSTEM_PROMPT = (
 )
 
 MAX_STEPS = 5   # tool-call iterations allowed within a single turn
+
+
+def history_message(msg) -> dict:
+    """The assistant message we keep in history. Our history policy: keep answers
+    and tool calls, drop reasoning_content (the model's thinking for that step).
+    It keeps the history small, and the streamed path never collects it anyway."""
+    turn = msg.model_dump(exclude_none=True)
+    turn.pop("reasoning_content", None)
+    return turn
 
 
 def run_tool(name: str, arguments: dict) -> str:
@@ -258,10 +328,11 @@ class ChatSession:
         for step in range(1, MAX_STEPS + 1):
             response = client.chat.completions.create(
                 model=MODEL, messages=self.messages, tools=tools,
-                tool_choice="auto", temperature=0.2, max_tokens=400,
+                extra_body=THINK,
+                tool_choice="auto", temperature=0.2, max_tokens=AGENT_MAX_TOKENS,
             )
             message = response.choices[0].message
-            self.messages.append(message.model_dump(exclude_none=True))
+            self.messages.append(history_message(message))
 
             if not message.tool_calls:
                 self._trim()
@@ -296,18 +367,26 @@ class ChatSession:
         for step in range(1, MAX_STEPS + 1):
             stream_resp = client.chat.completions.create(
                 model=MODEL, messages=self.messages, tools=tools,
-                tool_choice="auto", temperature=0.2, max_tokens=400,
+                extra_body=THINK,
+                tool_choice="auto", temperature=0.2, max_tokens=AGENT_MAX_TOKENS,
                 stream=True,
             )
 
             text_parts = []
             tool_fragments = {}     # index -> {"id", "name", "arguments"}
             header_printed = False
+            thinking_shown = False
 
             for chunk in stream_resp:
                 if not chunk.choices:            # e.g. a trailing usage-only chunk
                     continue
                 delta = chunk.choices[0].delta
+
+                # With thinking on, the model reasons before any visible text. We don't
+                # print its reasoning, but we say it's working, so a pause isn't a hang.
+                if getattr(delta, "reasoning_content", None) and not (thinking_shown or header_printed):
+                    print("  (thinking...)", flush=True)
+                    thinking_shown = True
 
                 if delta.content:                # a piece of the visible answer
                     if not header_printed:
